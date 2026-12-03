@@ -658,14 +658,43 @@ impl RendezvousServer {
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
                 }
-                Some(rendezvous_message::Union::RegisterPk(_)) => {
-                    let res = register_pk_response::Result::NOT_SUPPORT;
+                Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    // CUSTOM: RegisterPk over TCP/WS for hybrid WSS+UDP mode.
+                    if rk.uuid.is_empty() || rk.pk.is_empty() { return false; }
+                    let id = rk.id; let ip = addr.ip().to_string();
+                    if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
+                        let mut m = RendezvousMessage::new(); m.set_register_pk_response(RegisterPkResponse { result: register_pk_response::Result::UUID_MISMATCH.into(), ..Default::default() }); Self::send_to_sink(sink, m).await; return false;
+                    }
+                    if !self.check_ip_blocker(&ip, &id).await {
+                        let mut m = RendezvousMessage::new(); m.set_register_pk_response(RegisterPkResponse { result: register_pk_response::Result::TOO_FREQUENT.into(), ..Default::default() }); Self::send_to_sink(sink, m).await; return false;
+                    }
+                    let peer = self.pm.get_or(&id).await;
+                    let (changed, ip_changed) = {
+                        let p = peer.read().await;
+                        if p.uuid.is_empty() { (true, false) }
+                        else if p.uuid == rk.uuid { let ic = p.info.ip != ip; (p.uuid != rk.uuid || p.pk != rk.pk || ic, ic) }
+                        else { let mut m = RendezvousMessage::new(); m.set_register_pk_response(RegisterPkResponse { result: register_pk_response::Result::UUID_MISMATCH.into(), ..Default::default() }); Self::send_to_sink(sink, m).await; return false; }
+                    };
+                    let mut req_pk = peer.read().await.reg_pk;
+                    if req_pk.1.elapsed().as_secs() > 6 { req_pk.0 = 0; }
+                    else if req_pk.0 > 2 { let mut m = RendezvousMessage::new(); m.set_register_pk_response(RegisterPkResponse { result: register_pk_response::Result::TOO_FREQUENT.into(), ..Default::default() }); Self::send_to_sink(sink, m).await; return false; }
+                    req_pk.0 += 1; req_pk.1 = Instant::now(); peer.write().await.reg_pk = req_pk;
+                    if changed { self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await; }
+                    log::debug!("CUSTOM RegisterPk over TCP/WS ok from {}", addr);
                     let mut msg_out = RendezvousMessage::new();
-                    msg_out.set_register_pk_response(RegisterPkResponse {
-                        result: res.into(),
-                        ..Default::default()
-                    });
+                    msg_out.set_register_pk_response(RegisterPkResponse { result: register_pk_response::Result::OK.into(), ..Default::default() });
                     Self::send_to_sink(sink, msg_out).await;
+                }
+                Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+                    // CUSTOM: RegisterPeer over TCP/WS. UDP punch endpoint is in PunchHoleRequest.udp_port.
+                    if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
+                        let _ = self.update_addr_sink(rp.id, addr, sink).await;
+                        if self.inner.serial > rp.serial {
+                            let mut m = RendezvousMessage::new();
+                            m.set_configure_update(ConfigUpdate { serial: self.inner.serial, rendezvous_servers: (*self.rendezvous_servers).clone(), ..Default::default() });
+                            Self::send_to_sink(sink, m).await;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -673,6 +702,27 @@ impl RendezvousServer {
         false
     }
 
+    #[inline]
+    async fn update_addr_sink(
+        &mut self,
+        id: String,
+        socket_addr: SocketAddr,
+        sink: &mut Option<Sink<'_>>,
+    ) -> ResultType<()> {
+        let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
+            let mut old = old.write().await;
+            let ip = socket_addr.ip();
+            let ip_change = if old.socket_addr.port() != 0 { ip != old.socket_addr.ip() } else { ip.to_string() != old.info.ip } && !ip.is_loopback();
+            let request_pk = old.pk.is_empty() || ip_change;
+            if !request_pk { old.socket_addr = socket_addr; old.last_reg_time = Instant::now(); }
+            (request_pk, ip_change)
+        } else { (true, None) };
+        if let Some(old) = ip_change { log::info!("IP change of {} from {} to {}", id, old, socket_addr); }
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_register_peer_response(RegisterPeerResponse { request_pk, ..Default::default() });
+        Self::send_to_sink(sink, msg_out).await;
+        Ok(())
+    }
     #[inline]
     async fn update_addr(
         &mut self,
