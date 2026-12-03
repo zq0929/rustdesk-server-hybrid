@@ -1,0 +1,35 @@
+name: Build Hybrid Server (gnu)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-amd64:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libsqlite3-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build hbbs/hbbr (gnu)
+        run: cargo build --release --target x86_64-unknown-linux-gnu --bin hbbs --bin hbbr
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybrid-server-amd64
+          path: |
+            target/x86_64-unknown-linux-gnu/release/hbbs
+            target/x86_64-unknown-linux-gnu/release/hbbr
