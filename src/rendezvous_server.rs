@@ -707,15 +707,16 @@ impl RendezvousServer {
         &mut self,
         id: String,
         socket_addr: SocketAddr,
-        sink: &mut Option<Sink<'_>>,
+        sink: &mut Option<Sink>,
     ) -> ResultType<()> {
         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
             let mut old = old.write().await;
             let ip = socket_addr.ip();
-            let ip_change = if old.socket_addr.port() != 0 { ip != old.socket_addr.ip() } else { ip.to_string() != old.info.ip } && !ip.is_loopback();
-            let request_pk = old.pk.is_empty() || ip_change;
+            let ip_changed_bool = if old.socket_addr.port() != 0 { ip != old.socket_addr.ip() } else { ip.to_string() != old.info.ip } && !ip.is_loopback();
+            let request_pk = old.pk.is_empty() || ip_changed_bool;
             if !request_pk { old.socket_addr = socket_addr; old.last_reg_time = Instant::now(); }
-            (request_pk, ip_change)
+            let old_addr_log = if ip_changed_bool && old.reg_pk.0 <= 2 { Some(if old.socket_addr.port() == 0 { old.info.ip.clone() } else { old.socket_addr.to_string() }) } else { None };
+            (request_pk, old_addr_log)
         } else { (true, None) };
         if let Some(old) = ip_change { log::info!("IP change of {} from {} to {}", id, old, socket_addr); }
         let mut msg_out = RendezvousMessage::new();
